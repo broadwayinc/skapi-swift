@@ -12,28 +12,32 @@ public struct RealtimeEvent: Sendable {
     public let message: JSON
     /// The sender's user ID.
     public let sender: String?
+    /// Who sent it, set by the server from the sender's verified login, never by the sender:
+    /// "owner" (the project owner), "admin" (access group 90 ~ 99) or "user". nil on notices.
+    public let senderType: String?
     /// The sender's connection id ("cid:...").
     public let senderCid: String?
     /// The group the message was sent to.
     public let senderRid: String?
     public let code: String?
 
-    init(type: String, message: JSON, sender: String? = nil, senderCid: String? = nil, senderRid: String? = nil, code: String? = nil) {
+    init(type: String, message: JSON, sender: String? = nil, senderType: String? = nil, senderCid: String? = nil, senderRid: String? = nil, code: String? = nil) {
         self.type = type
         self.message = message
         self.sender = sender
+        self.senderType = senderType
         self.senderCid = senderCid
         self.senderRid = senderRid
         self.code = code
     }
 
     func with(message m: JSON) -> RealtimeEvent {
-        RealtimeEvent(type: type, message: m, sender: sender, senderCid: senderCid, senderRid: senderRid, code: code)
+        RealtimeEvent(type: type, message: m, sender: sender, senderType: senderType, senderCid: senderCid, senderRid: senderRid, code: code)
     }
 
-    /// The event as an object with the skapi-js keys (type, message, sender, sender_cid, sender_rid, code).
+    /// The event as an object with the skapi-js keys (type, message, sender, sender_type, sender_cid, sender_rid, code).
     public var json: JSON {
-        ["type": .string(type), "message": message, "sender": JSON(sender), "sender_cid": JSON(senderCid),
+        ["type": .string(type), "message": message, "sender": JSON(sender), "sender_type": JSON(senderType), "sender_cid": JSON(senderCid),
          "sender_rid": JSON(senderRid), "code": JSON(code)]
     }
 }
@@ -443,7 +447,7 @@ final class RealtimeConnection: @unchecked Sendable {
             if let v = data[key] { kind = name; payload = v; break }
         }
         guard let k = kind, k != "rtc", k != "ice" else { return }
-        let msg = RealtimeEvent(type: k, message: payload, sender: nonEmpty(data["#user_id"]), senderCid: nonEmpty(data["#scid"]).map { "cid:\($0)" },
+        let msg = RealtimeEvent(type: k, message: payload, sender: nonEmpty(data["#user_id"]), senderType: nonEmpty(data["#sender_type"]), senderCid: nonEmpty(data["#scid"]).map { "cid:\($0)" },
                                 senderRid: nonEmpty(data["#srid"]), code: nonEmpty(data["#code"]))
         if k == "notice" {
             await notice(msg)
