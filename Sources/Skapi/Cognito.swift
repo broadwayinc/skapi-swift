@@ -112,7 +112,8 @@ struct CognitoClient {
     }
 }
 
-/// The user pool, as skapi-swift uses it. Sign-in is SRP only: the password never leaves the device.
+/// The user pool, as skapi-swift uses it. Password sign-in is SRP only: the password never leaves the
+/// device. The OpenID sign-in proof uses CUSTOM_AUTH, with no password at all.
 /// No device tracking (off on every Skapi user pool) and no text messages of any kind.
 final class UserPool: @unchecked Sendable {
     let userPoolId: String
@@ -213,6 +214,26 @@ final class UserPool: @unchecked Sendable {
         body["ClientMetadata"] = [:]
         let answer = try await client.request("RespondToAuthChallenge", body)
         return (srpUsername, try finish(srpUsername, answer))
+    }
+
+    /// CUSTOM_AUTH sign-in with the OpenID sign-in proof (openid-logger's openid_auth answer). No SRP_A,
+    /// no SECRET_HASH: InitiateAuth with USERNAME only, then the CUSTOM_CHALLENGE answered with the
+    /// proof. Returns (username, session), or throws Challenge (SOFTWARE_TOKEN_MFA, ...) and
+    /// CognitoError as authenticate() does. The proof is sent once and never kept.
+    func authenticateCustom(username: String, proof: String) async throws -> (String, SkapiSession) {
+        let data = try await client.request("InitiateAuth", [
+            "AuthFlow": "CUSTOM_AUTH",
+            "ClientId": .string(clientId),
+            "AuthParameters": ["USERNAME": .string(username)],
+        ])
+        guard data["ChallengeName"]?.string == "CUSTOM_CHALLENGE" else { return (username, try finish(username, data)) }
+        let name = data["ChallengeParameters"]?.object?["USERNAME"]?.string ?? username
+        let answer = try await respond([
+            "ChallengeName": "CUSTOM_CHALLENGE",
+            "ClientId": .string(clientId),
+            "ChallengeResponses": ["USERNAME": .string(name), "ANSWER": .string(proof)],
+        ], session: data["Session"]?.string)
+        return (name, try finish(name, answer))
     }
 
     private func finish(_ username: String, _ answer: JSONObject) throws -> SkapiSession {

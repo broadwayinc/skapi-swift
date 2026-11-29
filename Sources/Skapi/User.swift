@@ -108,6 +108,64 @@ extension Skapi {
         }
     }
 
+    /// The OpenID sign-in by proof (openid-logger's openid_auth answer): Cognito CUSTOM_AUTH, then the
+    /// same success steps as a password sign-in. There is no password here, so the encryption keyring
+    /// is left alone (openIdLogin takes the password path when encryption is on).
+    func authenticateOpenIDProof(username: String, proof: String) async throws -> JSON {
+        requestSignupConfirmation = nil
+        disabledAccount = nil
+        pendingMFA = nil
+        let pool = try await userPool()
+        do {
+            let (name, session) = try await pool.authenticateCustom(username: username, proof: proof)
+            try adoptSession(name, session)
+            disabledAccount = nil
+            return profile
+        } catch let ch as Challenge {
+            return try await handleOpenIDProofChallenge(ch, username: username)
+        } catch let err as CognitoError {
+            let message = err.message ?? ""
+            switch err.code {
+            case "NotAuthorizedException" where message.contains("User is disabled."):
+                disabledAccount = username
+                throw SkapiError("This account is disabled.", code: "USER_IS_DISABLED", cause: err)
+            case "NotAuthorizedException", "UserNotFoundException":
+                // the proof was refused, already used or expired (or the challenge session ran out)
+                throw SkapiError("The OpenID sign-in could not be completed. Please try again.", code: "INVALID_REQUEST", cause: err)
+            case "UserNotConfirmedException":
+                requestSignupConfirmation = username
+                throw SkapiError("User's signup confirmation is required.", code: "SIGNUP_CONFIRMATION_NEEDED", cause: err)
+            case "TooManyRequestsException", "LimitExceededException":
+                throw SkapiError("Too many attempts. Please try again later.", code: "REQUEST_EXCEED", cause: err)
+            case "NetworkError":
+                throw SkapiError("Network error", code: "NETWORK_ERROR", cause: err)
+            default:
+                let parsed = parsedCognitoError(err)
+                if parsed.code == "SIGNUP_CONFIRMATION_NEEDED" { requestSignupConfirmation = username }
+                throw parsed
+            }
+        }
+    }
+
+    private func handleOpenIDProofChallenge(_ ch: Challenge, username: String) async throws -> JSON {
+        let name = ch.parameters["USERNAME"]?.string ?? ch.parameters["USER_ID_FOR_SRP"]?.string ?? username
+        switch ch.name {
+        case "SOFTWARE_TOKEN_MFA":
+            // no password on this path: verifyMFA's encAfterLogin does nothing with an empty one
+            pendingMFA = (name, ch.session, "")
+            throw SkapiError("A code from the authenticator app is required to sign in. Call verifyMFA() with the code.", code: "MFA_REQUIRED")
+        case "SELECT_MFA_TYPE":
+            let next = try await userPool().selectMFAType(username: name, answerName: "SOFTWARE_TOKEN_MFA", challengeSession: ch.session)
+            return try await handleOpenIDProofChallenge(next, username: username)
+        case "SMS_MFA":
+            throw SkapiError("Sign-in codes by SMS are not supported.", code: "INVALID_REQUEST")
+        case "MFA_SETUP":
+            throw SkapiError("The account must set up an authenticator app before signing in.", code: "INVALID_REQUEST")
+        default:
+            throw SkapiError("Unsupported sign-in step: \(ch.name).", code: "INVALID_REQUEST")
+        }
+    }
+
     /// Signs in with the e-mail (or username) and password. Returns the user's profile.
     /// Throws code `MFA_REQUIRED` when the account has two-step login on: call `verifyMFA(code:)`.
     @discardableResult
@@ -538,6 +596,23 @@ extension Skapi {
 
     /// Signs in with a token from your OpenID provider, through the OpenID logger set up as `id`.
     /// merge: true, or the profile attributes to merge into an existing account with the same e-mail.
+    /// Merging replaces the account's password and signs the account out on every device. When the
+    /// account's e-mail is not the e-mail the OpenID provider shares, the account's e-mail stops
+    /// counting as verified (the user can verify it again once signed in). After a merge the user can
+    /// give the account a password of their own with a password reset. Without merge, an existing
+    /// account throws code `ACCOUNT_EXISTS` ("The account already exists."): ask the user, then call
+    /// again with merge.
+    /// No password reaches the app: the server checks the provider's token and the account and
+    /// answers with a short-lived sign-in proof (valid 5 minutes, one account); the SDK answers the
+    /// user pool's custom auth challenge with it and the user pool issues the tokens to the app. A
+    /// refused or expired proof throws `INVALID_REQUEST`: start the OpenID sign-in again.
+    /// An OpenID user may also set a password of their own with a password reset (`forgotPassword`,
+    /// then `resetPassword`; the code goes to the account's verified e-mail) and keep signing in with
+    /// OpenID. SDK 2.7.0 and older cannot sign in with OpenID on such an account.
+    /// With encryption on, the previous password sign-in is kept (the encryption keys are tied to
+    /// that password). An account with an authenticator app also keeps it: throws code
+    /// `MFA_REQUIRED`, then call `verifyMFA(code:)`. An account with both a password of its own and
+    /// an authenticator app throws `INVALID_REQUEST`: sign in with the password.
     /// Returns ["userProfile": profile, "openid": the provider's profile].
     public func openIdLogin(token: String, id: String, merge: JSON? = nil, template: JSON? = nil) async throws -> JSON {
         try await ensureConnection()
@@ -558,7 +633,19 @@ extension Skapi {
                 body["template_welcome"] = .string(s)
             }
         }
+        // Asks for a sign-in proof instead of the account's password. Not with encryption on: an
+        // OpenID user's encryption keyring is wrapped under that password, so the password path must
+        // run for the keyring to unlock.
+        if enc == nil { body["custom_auth"] = true }
+        // ACCOUNT_EXISTS (the account exists and merge was not asked) comes back as the server's error.
         let reply = try await call("openid-logger", .object(body))
+        if let auth = reply["openid_auth"]?.object, let username = auth["username"]?.string, let proof = auth["proof"]?.string,
+           !username.isEmpty, !proof.isEmpty {
+            // used at once: the proof lives 5 minutes, so it is never kept
+            let profile = try await authenticateOpenIDProof(username: username, proof: proof)
+            return ["userProfile": profile, "openid": reply["openid"] ?? .null]
+        }
+        // older backends, and accounts the server keeps on the password path: "<suffix>#<password>"
         let logger = (reply["logger"]?.pyString ?? "").components(separatedBy: "#")
         let profile = try await authenticate("\(service)-\(logger[0])", logger.count > 1 ? logger[1] : "", raw: true, isOpenID: true)
         return ["userProfile": profile, "openid": reply["openid"] ?? .null]
