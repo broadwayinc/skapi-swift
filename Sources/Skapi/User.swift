@@ -793,9 +793,16 @@ extension Skapi {
         if auth && method == "GET" { throw paramError("Signed-in consumption is POST only.") }
         let route = auth ? "tpa" : (method == "GET" ? "tg" : "tp")
         let url = "https://\(service.prefix(4)).skapi.dev/\(route)/\(service)/\(ticketId)"
-        let token = auth ? try await freshIdToken() : nil
         let body: JSON = (data?.truthy ?? false) ? data! : .object(JSONObject())
-        let reply = try await requester.request(url, body, method: method, token: token, ignoreService: true)
+        let reply: JSON
+        if auth {
+            // a TOKEN_OUTDATED answer refreshes the token and sends once more (sendSigned)
+            reply = try await sendSigned { token in
+                try await requester.request(url, body, method: method, token: token, ignoreService: true)
+            }
+        } else {
+            reply = try await requester.request(url, body, method: method, token: nil, ignoreService: true)
+        }
         if let o = reply.object, o.contains("stage") {
             throw SkapiError(o["message"]?.string ?? "Ticket failed.", code: o["code"]?.string ?? "ERROR", cause: reply)
         }

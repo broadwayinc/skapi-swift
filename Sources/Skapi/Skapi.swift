@@ -371,9 +371,35 @@ public actor Skapi {
     func call(_ path: String, _ data: JSON? = nil, auth: Bool = false, method: String = "POST",
               fetchOptions: JSONObject? = nil, ignoreService: Bool = false) async throws -> JSON {
         try await ensureConnection()
-        let token = auth ? try await tokenForRequest() : nil
-        return try await requester.request(path, data, auth: auth, method: method, token: token, fetchOptions: fetchOptions,
-                                           ignoreService: ignoreService)
+        guard auth else {
+            return try await requester.request(path, data, auth: false, method: method, token: nil, fetchOptions: fetchOptions,
+                                               ignoreService: ignoreService)
+        }
+        return try await sendSigned { token in
+            try await requester.request(path, data, auth: true, method: method, token: token, fetchOptions: fetchOptions,
+                                        ignoreService: ignoreService)
+        }
+    }
+
+    /// `send(idToken)` with a fresh ID token. The server answers TOKEN_OUTDATED when the user's access
+    /// changed after the token was issued (an admin lowered their access group): the token still claims
+    /// the old one. The token is then refreshed, which brings the present access group, and `send` goes
+    /// once more with the new token (as skapi-js requestCore). A second refusal is thrown as it is; a
+    /// refresh that fails is thrown marked `isTokenFailure`, as for any request.
+    func sendSigned(_ send: (String) async throws -> JSON) async throws -> JSON {
+        let token = try await tokenForRequest()
+        do {
+            return try await send(token)
+        } catch let e as SkapiError where e.code == "TOKEN_OUTDATED" && sess != nil && !Task.isCancelled {
+            do {
+                try await refreshSession()  // forced, even when the token is not near its end
+            } catch var refreshError as SkapiError {
+                refreshError.isTokenFailure = true
+                throw refreshError
+            }
+            let renewed = try await tokenForRequest()
+            return try await send(renewed)
+        }
     }
 
     /// freshIdToken for a request, with a failure marked `isTokenFailure` (the request was never sent).

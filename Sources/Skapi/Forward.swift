@@ -235,9 +235,17 @@ extension Skapi {
         if body["body_b64"].truthy && body["data"].truthy { throw paramError("\"data\" cannot be sent with \"multipart\": true.") }
         if secretNamed && !hasSecret { body["secretName"] = nil }
 
-        let token = signedIn ? try await tokenForRequest() : nil
-        let extra = signedIn ? ["X-Access-Token": sess?.accessToken.jwtToken ?? ""] : nil
-        var res = try await requester.request("csr", .object(body), auth: signedIn, token: token, extraHeaders: extra)
+        let csrBody: JSON = .object(body)
+        var res: JSON
+        if signedIn {
+            // a TOKEN_OUTDATED answer refreshes the token and sends once more (sendSigned)
+            res = try await sendSigned { token in
+                let extra = ["X-Access-Token": sess?.accessToken.jwtToken ?? ""]
+                return try await requester.request("csr", csrBody, auth: true, token: token, extraHeaders: extra)
+            }
+        } else {
+            res = try await requester.request("csr", csrBody, auth: false, token: nil, extraHeaders: nil)
+        }
 
         let svc = params["service"]?.string ?? service
         if Skapi.isStatusEnvelope(res), let st = res["status"]?.string, st == "running" || st == "pending" {
