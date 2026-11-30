@@ -62,7 +62,7 @@ extension Skapi {
         do {
             let (srpUsername, session) = try await pool.authenticate(username: username, password: password)
             try adoptSession(srpUsername, session)
-            openIdPasswordUser = isOpenID ? srpUsername : nil
+            markOpenIdSignIn(srpUsername, openId: isOpenID, password: password)
             disabledAccount = nil
             await encAfterLogin(password)
             return profile
@@ -115,7 +115,7 @@ extension Skapi {
                     throw SkapiError(err.message ?? "Failed to authenticate user.", code: err.code, cause: err)
                 }
                 try adoptSession(srpUsername, session)
-                openIdPasswordUser = openIdPassword ? srpUsername : nil
+                markOpenIdSignIn(srpUsername, openId: openIdPassword, password: password)
                 await encAfterLogin(password)
                 return profile
             }
@@ -147,7 +147,7 @@ extension Skapi {
         do {
             let (name, session) = try await pool.authenticateCustom(username: username, proof: proof)
             try adoptSession(name, session)
-            openIdPasswordUser = nil
+            markOpenIdSignIn(name, openId: false, password: nil)
             disabledAccount = nil
             return profile
         } catch let ch as Challenge {
@@ -254,7 +254,7 @@ extension Skapi {
         }
         pendingMFA = nil
         try adoptSession(pending.username, session)
-        openIdPasswordUser = pending.openIdPassword ? pending.username : nil
+        markOpenIdSignIn(pending.username, openId: pending.openIdPassword, password: pending.password)
         disabledAccount = nil
         await encAfterLogin(pending.password)
         return profile
@@ -316,6 +316,7 @@ extension Skapi {
         let username = payload["cognito:username"]?.string ?? ""
         try adoptSession(username, session)
         openIdPasswordUser = nil
+        openIdPasswordHeld = nil
         try await userPool().cacheTokens(username, session)
         return profile
     }
@@ -641,7 +642,11 @@ extension Skapi {
     /// then `resetPassword`; the code goes to the account's verified e-mail) and keep signing in with
     /// OpenID. SDK 2.7.0 and older cannot sign in with OpenID on such an account.
     /// With encryption on, the previous password sign-in is kept (the encryption keys are tied to
-    /// that password). An account with an authenticator app also keeps it: throws code
+    /// that password). When that password does not open the keyring, the sign-in succeeds with
+    /// encryption locked (getEncryptionStatus() is "locked"): unlock it once in that session with
+    /// `unlockEncryptionWithRecoveryCode(_:)` (or, after a merge, `unlockEncryption(password:)` with
+    /// the old password), and every later openIdLogin() on any device opens it by itself. An account
+    /// with an authenticator app also keeps the previous sign-in: throws code
     /// `MFA_REQUIRED`, then call `verifyMFA(code:)`. An account with both a password of its own and
     /// an authenticator app throws `INVALID_REQUEST`: sign in with the password.
     /// Returns ["userProfile": profile, "openid": the provider's profile].

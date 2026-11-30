@@ -71,6 +71,37 @@ extension Skapi {
         return nil
     }
 
+    /// True when one of the password wraps in wraps opens under password.
+    func passwordWrapOpens(_ wraps: [JSON], _ password: String, _ uid: String) -> Bool {
+        guard wraps.contains(where: { $0["p"] == .string("password") }) else { return false }
+        return (try? openWithPassword(["wraps": .array(wraps)], password, uid)) != nil
+    }
+
+    /// In a session openIdLogin() signed in with the password the server handed the SDK (encryption
+    /// on): adds a password wrap under that password to the keyring when none opens under it yet, so the
+    /// next openIdLogin() on any device opens the keyring without the recovery code. typed is the
+    /// password the keyring was just opened with (nothing to add when it is that password). Best effort:
+    /// a failure never fails the unlock (the next openIdLogin() then stays locked, as before).
+    func addOpenIdWrap(typed: String) async {
+        guard let s = enc, let d = openIdSignInPassword(), d != typed, s.status == "unlocked", let mk = s.mk,
+              !s.keyringRecordId.isEmpty, s.userId == me else { return }
+        let uid = s.userId
+        do {
+            let res = try await getRecords(["record_id": .string(s.keyringRecordId)], fetchOptions: ["limit": 1])
+            guard let base = res["list"]?[0]?["data"]?.object else { return }
+            let wraps = base["wraps"]?.array ?? []
+            if passwordWrapOpens(wraps, d, uid) { return }
+            var data = base
+            data["wraps"] = .array(wraps + [try passwordWrap(mk, d, uid)])
+            data["updated"] = .number(nowMs())
+            // a lock, sign-out or another sign-in since the read: nothing is written
+            guard s.status == "unlocked", s.mk == mk, s.userId == me, openIdSignInPassword() == d else { return }
+            try await writeKeyringChange(s.keyringRecordId, base: base, next: data)
+        } catch {
+            warn("encryption: the keyring was not wrapped for the next OpenID sign-in: \(error)")
+        }
+    }
+
     /// A keyring wrap's identity: its id, or its ciphertext for a wrap written without an id.
     static func wrapKey(_ w: JSON?) -> String {
         if let id = w?["id"]?.string, !id.isEmpty { return id }
@@ -986,6 +1017,10 @@ extension Skapi {
     public nonisolated func isWithheld(_ value: JSON?) -> Bool { value?[Enc.withheld] == .bool(true) }
 
     /// Opens encryption with the password, for a session restored from storage without a remembered device key.
+    /// In a session openIdLogin() started where encryption stayed locked because the account had a
+    /// password of its own before it was merged with OpenID, the account's old password opens it here,
+    /// and the keys are also set up for OpenID sign-in: the next openIdLogin() on any device opens them
+    /// without it.
     @discardableResult
     public func unlockEncryption(password: String) async throws -> JSON {
         guard let s = enc else { throw Enc.err("Encryption is not enabled for this instance.", "INVALID_REQUEST") }
@@ -994,6 +1029,8 @@ extension Skapi {
         await awaitEncReady()
         try await ensureKeyring(password, create: false)  // opens an existing keyring only
         if s.status != "unlocked" { throw Enc.err("Encryption could not be unlocked: \(s.reason)", "ENCRYPTION_LOCKED") }
+        // an openIdLogin() session opened with the old password: the next openIdLogin() opens it too
+        await addOpenIdWrap(typed: password)
         return ["status": "unlocked"]
     }
 
@@ -1031,6 +1068,17 @@ extension Skapi {
     /// Returns ["status", "repaired", "encryptionRecoveryCode"] with a new code.
     /// password is checked first: when it is not the account's current password this throws
     /// INCORRECT_USERNAME_OR_PASSWORD and nothing changes.
+    ///
+    /// An OpenID user is asked for the code when openIdLogin() leaves encryption locked because the
+    /// keys are set up for something the OpenID sign-in does not have:
+    /// - a password account merged with OpenID: the keys are set up for the old password
+    ///   (`unlockEncryption(password:)` with the old password also works);
+    /// - the OpenID logger was set up again, or the server's key changed: the keys are set up for an
+    ///   older OpenID sign-in that no app ever saw, so the code is the only way back.
+    ///
+    /// Call it in that openIdLogin() session (no password needed; one given there is not checked, the
+    /// app never had the account's password): it also sets the keys up for OpenID sign-in, so the code
+    /// is needed once and every later openIdLogin() on any device opens them by itself.
     @discardableResult
     public func unlockEncryptionWithRecoveryCode(_ code: String, password: String? = nil) async throws -> JSON {
         guard let s = enc else { throw Enc.err("Encryption is not enabled for this instance.", "INVALID_REQUEST") }
@@ -1070,6 +1118,13 @@ extension Skapi {
         if let p = password, !p.isEmpty {
             wraps = wraps.filter { $0["p"] != .string("password") } + [try passwordWrap(masterKey, p, uid)]
             repaired = true
+        }
+        // A session openIdLogin() signed in with the password the server handed the SDK: the keyring was
+        // locked under something else (the old password of a merged account, an older OpenID password).
+        // A wrap under this sign-in's password is added unless one already opens, so the next
+        // openIdLogin() on any device opens the keyring without the code. Every other wrap stays.
+        if let d = openIdSignInPassword(), d != password, !passwordWrapOpens(wraps, d, uid) {
+            wraps.append(try passwordWrap(masterKey, d, uid))
         }
         if s.cfg.recovery == .code {
             let (w, c) = try recoveryWrap(masterKey, uid)

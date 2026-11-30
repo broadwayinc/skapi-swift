@@ -79,6 +79,31 @@ public actor Skapi {
             if let u = openIdPasswordUser { p.storage.setItem("\(p.keyPrefix).\(u).openIdPassword", "1") }
         }
     }
+    /// With record encryption on: the password the server handed openIdLogin() for openIdPasswordUser's
+    /// sign-in, for that session only. Kept in memory here and nowhere else (never stored, never in the
+    /// device store, never logged or sent): unlockEncryption() and unlockEncryptionWithRecoveryCode()
+    /// add a keyring wrap under it, so the next openIdLogin() opens the keyring without the recovery
+    /// code. Cleared by any other sign-in, by loginWithToken() and by sign-out; a restored session has none.
+    var openIdPasswordHeld: (username: String, password: String)?
+
+    /// Notes a new sign-in as username: openId when openIdLogin() made it with the password the server
+    /// handed the SDK. That password is held (memory only) when encryption is on.
+    func markOpenIdSignIn(_ username: String, openId: Bool, password: String?) {
+        openIdPasswordUser = openId ? username : nil
+        if openId, enc != nil, let p = password, !p.isEmpty {
+            openIdPasswordHeld = (username, p)
+        } else {
+            openIdPasswordHeld = nil
+        }
+    }
+
+    /// The held openIdLogin() password while its sign-in is still this session, or nil for any other
+    /// session (a password sign-in, the proof path, a restored session, encryption off).
+    func openIdSignInPassword() -> String? {
+        guard let h = openIdPasswordHeld, !h.password.isEmpty, let u = cognitoUsername, h.username == u,
+              openIdPasswordUser == u, userObj != nil else { return nil }
+        return h.password
+    }
     var userObj: JSONObject?
     var restoreTask: Task<Bool, Never>?
     var restoreDone = false
@@ -278,6 +303,7 @@ public actor Skapi {
         sess = nil
         cognitoUsername = nil
         openIdPasswordUser = nil
+        openIdPasswordHeld = nil
         userObj = nil
         signOuts += 1  // a refresh still running from before this point is not adopted
         restoreRefreshedToken = nil
