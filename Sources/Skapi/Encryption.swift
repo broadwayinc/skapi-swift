@@ -71,6 +71,42 @@ extension Skapi {
         return nil
     }
 
+    /// A keyring wrap's identity: its id, or its ciphertext for a wrap written without an id.
+    static func wrapKey(_ w: JSON?) -> String {
+        if let id = w?["id"]?.string, !id.isEmpty { return id }
+        return w?["ct"]?.string ?? ""
+    }
+
+    /// Writes a change to the keyring. base is the keyring data this writer read and next is that data
+    /// with its change made. Another device can write the keyring between that read and this write (a
+    /// password change, a recovery unlock, a new recovery code), and writing next as it is would erase
+    /// what that device added. So the latest keyring is read again right before the write and only THIS
+    /// writer's change is applied to it: the wraps it added and removed (by wrap id) and the other fields
+    /// it changed. A wrap another writer added since stays, and a wrap this writer removed is never
+    /// written back. The record API has no conditional write. With one writer the result is next.
+    /// As skapi-js writeKeyringChange.
+    func writeKeyringChange(_ recordId: String, base: JSONObject, next: JSONObject) async throws {
+        let baseWraps = base["wraps"]?.array ?? []
+        let nextWraps = next["wraps"]?.array ?? []
+        let baseKeys = Set(baseWraps.map { Skapi.wrapKey($0) })
+        let nextKeys = Set(nextWraps.map { Skapi.wrapKey($0) })
+        let added = nextWraps.filter { !baseKeys.contains(Skapi.wrapKey($0)) }
+        let removed = baseKeys.subtracting(nextKeys)
+
+        let res = try await getRecords(["record_id": .string(recordId)], fetchOptions: ["limit": 1])
+        let latest = res["list"]?[0]?["data"]?.object ?? base
+        var merged = latest
+        for k in base.keys + next.keys.filter({ !base.contains($0) }) where k != "wraps" && k != "updated" {
+            if base[k] != next[k] { merged[k] = next[k] }  // nil removes the key
+        }
+        var wraps = (latest["wraps"]?.array ?? []).filter { !removed.contains(Skapi.wrapKey($0)) }
+        var have = Set(wraps.map { Skapi.wrapKey($0) })
+        for w in added where have.insert(Skapi.wrapKey(w)).inserted { wraps.append(w) }
+        merged["wraps"] = .array(wraps)
+        merged["updated"] = next["updated"] ?? .number(nowMs())
+        try await postRecord(.object(merged), config: ["record_id": .string(recordId)])
+    }
+
     func adoptKeyring(_ keyring: JSONObject, _ mk: Data, _ uid: String) async throws {
         guard let s = enc else { return }
         let data = keyring["data"]?.object ?? JSONObject()
@@ -187,12 +223,7 @@ extension Skapi {
     /// Open the keyring with the password, or create it when there is none. Creating is for login
     /// only, where the password was just proven; unlockEncryption passes create: false.
     func ensureKeyring(_ password: String, create: Bool = true) async throws {
-        guard let s = enc, let u = userObj else { return }
-        if u["is_openid"].truthy {
-            s.status = "locked"
-            s.reason = "OPENID_UNSUPPORTED"
-            return
-        }
+        guard let s = enc, userObj != nil else { return }
         let uid = me
         let gen = s.gen
         if let keyring = try await findKeyring(uid) {
@@ -220,9 +251,12 @@ extension Skapi {
         s.clear()
     }
 
-    /// true when the keyring got a wrap under the new password (to prune after the change).
-    func encRewrapPassword(current: String, new: String) async throws -> Bool {
-        guard let s = enc else { return false }
+    /// Adds a wrap under the new password to the keyring, before the password changes. Returns the ids of
+    /// the password wraps that were there before it, for encPruneWraps() to remove once the password has
+    /// changed, or nil when encryption is off.
+    func encRewrapPassword(current: String, new: String) async throws -> [String]? {
+        guard let s = enc else { return nil }
+        await awaitEncReady()  // right after launch the unlock from the device store may still be running
         guard s.status == "unlocked", s.mk != nil else {
             throw Enc.err("Encryption must be unlocked before changing the password, or the encryption keyring would be left " +
                           "wrapped under a password that no longer exists. Call unlockEncryption(password:) first.", "ENCRYPTION_LOCKED")
@@ -232,27 +266,33 @@ extension Skapi {
             throw Enc.err("The encryption keyring could not be read, so the password change was stopped before it could strand it.", "ENCRYPTION_KEYRING_CORRUPT")
         }
         let uid = me
-        var data = keyring["data"]?.object ?? JSONObject()
+        let base = keyring["data"]?.object ?? JSONObject()
+        var data = base
         guard let mk = try openWithPassword(data, current, uid) else {
             throw Enc.err("Incorrect current password: the encryption keyring was not re-wrapped.", "ENCRYPTION_BAD_PASSWORD")
         }
         data["wraps"] = .array((data["wraps"]?.array ?? []) + [try passwordWrap(mk, new, uid)])
         data["updated"] = .number(nowMs())
-        try await postRecord(.object(data), config: ["record_id": .string(s.keyringRecordId)])
-        return true
+        try await writeKeyringChange(s.keyringRecordId, base: base, next: data)
+        return (base["wraps"]?.array ?? []).filter { $0["p"] == .string("password") }.map { Skapi.wrapKey($0) }
     }
 
-    func encPruneWraps() async {
+    /// Drops the old password wraps after the password changed. stale is what encRewrapPassword()
+    /// returned: only those wraps are removed, so a wrap another device added meanwhile stays.
+    func encPruneWraps(_ stale: [String]) async {
         guard let s = enc, s.status == "unlocked" else { return }
         do {
             let res = try await getRecords(["record_id": .string(s.keyringRecordId)], fetchOptions: ["limit": 1])
-            guard var data = res["list"]?[0]?["data"]?.object else { return }
-            let all = data["wraps"]?.array ?? []
-            let pw = all.filter { $0["p"] == .string("password") }.sorted { ($0["created"]?.number ?? 0) > ($1["created"]?.number ?? 0) }
-            if pw.count > 1 {
-                data["wraps"] = .array([pw[0]] + all.filter { $0["p"] != .string("password") })
+            guard let base = res["list"]?[0]?["data"]?.object else { return }
+            let all = base["wraps"]?.array ?? []
+            let drop = Set(stale)
+            let next = all.filter { $0["p"] != .string("password") || !drop.contains(Skapi.wrapKey($0)) }
+            // never leave the keyring with no password wrap at all
+            if next.count < all.count && next.contains(where: { $0["p"] == .string("password") }) {
+                var data = base
+                data["wraps"] = .array(next)
                 data["updated"] = .number(nowMs())
-                try await postRecord(.object(data), config: ["record_id": .string(s.keyringRecordId)])
+                try await writeKeyringChange(s.keyringRecordId, base: base, next: data)
             }
         } catch {
             warn("encryption: old password wrap not pruned: \(error)")
@@ -346,12 +386,13 @@ extension Skapi {
     func persistPins() async throws {
         guard let s = enc, let mk = s.mk, !s.keyringRecordId.isEmpty else { return }
         let res = try await getRecords(["record_id": .string(s.keyringRecordId)], fetchOptions: ["limit": 1])
-        guard var data = res["list"]?[0]?["data"]?.object else { return }
+        guard let base = res["list"]?[0]?["data"]?.object else { return }
+        var data = base
         var pins = JSONObject()
         for (k, v) in s.pins { pins[k] = .string(v) }
         data["pins"] = .object(try Enc.seal(mk, utf8(JSON.object(pins).jsonString), utf8("\(Enc.v)|pins|\(service)/\(owner)|\(s.userId)")))
         data["updated"] = .number(nowMs())
-        try await postRecord(.object(data), config: ["record_id": .string(s.keyringRecordId)])
+        try await writeKeyringChange(s.keyringRecordId, base: base, next: data)
     }
 
     // ---- write ---------------------------------------------------------------------------------------
@@ -988,6 +1029,8 @@ extension Skapi {
     /// Opens encryption with the encryption recovery code (after a forgotten password was reset and
     /// the user signed in again). password: the new password, to wrap the keyring under it again.
     /// Returns ["status", "repaired", "encryptionRecoveryCode"] with a new code.
+    /// password is checked first: when it is not the account's current password this throws
+    /// INCORRECT_USERNAME_OR_PASSWORD and nothing changes.
     @discardableResult
     public func unlockEncryptionWithRecoveryCode(_ code: String, password: String? = nil) async throws -> JSON {
         guard let s = enc else { throw Enc.err("Encryption is not enabled for this instance.", "INVALID_REQUEST") }
@@ -995,12 +1038,18 @@ extension Skapi {
             throw Enc.err("User login is required. Reset the password and log in first, then use the encryption recovery code.", "INVALID_REQUEST")
         }
         if code.isEmpty { throw Enc.err("\"code\" is required.", "INVALID_PARAMETER") }
+        // The keyring is re-wrapped under password below and every older password wrap is deleted, so a
+        // typo there would leave it openable by the new recovery code only. Cognito checks it is the
+        // account's current password first; a wrong one throws INCORRECT_USERNAME_OR_PASSWORD and
+        // changes nothing. The session itself is not touched by the check.
+        if let p = password, !p.isEmpty { try await verifyCurrentPassword(p) }
         let uid = me
         guard let keyring = try await findKeyring(uid) else {
             throw Enc.err("This account has no encryption keyring, so there is nothing to recover.", "NOT_EXISTS")
         }
         let raw = try Enc.decodeRecoveryCode(code)
-        var data = keyring["data"]?.object ?? JSONObject()
+        let base = keyring["data"]?.object ?? JSONObject()
+        var data = base
         var mk: Data?
         let recoveryWraps = (data["wraps"]?.array ?? []).filter { $0["p"] == .string("recovery") }
             .sorted { ($0["created"]?.number ?? 0) > ($1["created"]?.number ?? 0) }
@@ -1029,7 +1078,7 @@ extension Skapi {
         }
         data["wraps"] = .array(wraps)
         data["updated"] = .number(nowMs())
-        try await postRecord(.object(data), config: ["record_id": keyring["record_id"] ?? .null])
+        try await writeKeyringChange(keyring["record_id"]?.string ?? "", base: base, next: data)
         if s.cfg.persistDevice { saveDevice() }
         return ["status": "unlocked", "repaired": .bool(repaired), "encryptionRecoveryCode": newCode.map { .string($0) } ?? .null]
     }
@@ -1038,6 +1087,8 @@ extension Skapi {
     @discardableResult
     public func regenerateEncryptionRecoveryCode() async throws -> JSON {
         guard let s = enc else { throw Enc.err("Encryption is not enabled for this instance.", "INVALID_REQUEST") }
+        await restore()  // a first call after launch starts the session restore and the device-store unlock
+        await awaitEncReady()  // right after launch the unlock from the device store may still be running
         guard s.status == "unlocked", let currentMk = s.mk else {
             throw Enc.err("Encryption must be unlocked to issue an encryption recovery code. Only someone who can already decrypt can create one.", "ENCRYPTION_LOCKED")
         }
@@ -1045,9 +1096,10 @@ extension Skapi {
             throw Enc.err("Encryption recovery codes are turned off for this instance (\"encryption.recovery\" is \"none\").", "INVALID_REQUEST")
         }
         let res = try await getRecords(["record_id": .string(s.keyringRecordId)], fetchOptions: ["limit": 1])
-        guard var data = res["list"]?[0]?["data"]?.object else {
+        guard let base = res["list"]?[0]?["data"]?.object else {
             throw Enc.err("The encryption keyring could not be read.", "ENCRYPTION_KEYRING_CORRUPT")
         }
+        var data = base
         guard let selfWrap = data["self"]?.object, selfWrap["ct"].truthy else {
             throw Enc.err("This keyring predates encryption recovery code rotation and cannot issue a new code. " +
                           "Use unlockEncryptionWithRecoveryCode() with the existing code, which issues a replacement.", "ENCRYPTION_KEYRING_CORRUPT")
@@ -1056,12 +1108,14 @@ extension Skapi {
         let (w, code) = try recoveryWrap(mk, s.userId)
         data["wraps"] = .array((data["wraps"]?.array ?? []).filter { $0["p"] != .string("recovery") } + [w])
         data["updated"] = .number(nowMs())
-        try await postRecord(.object(data), config: ["record_id": .string(s.keyringRecordId)])
+        try await writeKeyringChange(s.keyringRecordId, base: base, next: data)
         return ["encryptionRecoveryCode": .string(code)]
     }
 
     /// Trusts a peer's key fingerprint (checked out of band), replacing an earlier pin.
     public func pinPeerKey(userId: String, fingerprint: String) async throws {
+        if enc != nil { await restore() }  // a first call after launch starts the session restore and the device-store unlock
+        await awaitEncReady()  // right after launch the unlock from the device store may still be running
         guard let s = enc, s.status == "unlocked" else { throw Enc.err("Encryption is locked.", "ENCRYPTION_LOCKED") }
         s.pins[userId] = fingerprint
         s.peerPub[userId] = nil

@@ -26,6 +26,31 @@ extension Skapi {
 
     var profile: JSON { userObj.map { .object($0) } ?? .null }
 
+    /// Throws unless password is the signed-in account's current password: an SRP check (InitiateAuth
+    /// USER_SRP_AUTH, then PASSWORD_VERIFIER) for the account's own username. Used by
+    /// unlockEncryptionWithRecoveryCode() before it re-wraps the keyring under that password. The
+    /// session, its stored tokens and the listeners are not touched, and the check's tokens are dropped.
+    /// A session openIdLogin() signed in with the password the server handed the SDK is not checked: the
+    /// app never saw that password, so it cannot give it here.
+    func verifyCurrentPassword(_ password: String) async throws {
+        guard await signedIn(), let username = cognitoUsername, !username.isEmpty else {
+            throw SkapiError("User login is required.", code: "INVALID_REQUEST")
+        }
+        if openIdPasswordUser == username { return }
+        do {
+            try await userPool().verifyPassword(username: username, password: password)
+        } catch let err as CognitoError {
+            if err.code == "NotAuthorizedException" && !(err.message ?? "").contains("User is disabled.") {
+                throw SkapiError("The password is not this account's current password.", code: "INCORRECT_USERNAME_OR_PASSWORD", cause: err)
+            }
+            if ["TooManyRequestsException", "LimitExceededException"].contains(err.code) {
+                throw SkapiError("Too many attempts. Please try again later.", code: "REQUEST_EXCEED", cause: err)
+            }
+            if err.code == "NetworkError" { throw SkapiError("Network error", code: "NETWORK_ERROR", cause: err) }
+            throw parsedCognitoError(err)
+        }
+    }
+
     // ---- sign-in ------------------------------------------------------------------------------
 
     func authenticate(_ name: String, _ password: String, raw: Bool = false, isOpenID: Bool = false) async throws -> JSON {
@@ -37,11 +62,12 @@ extension Skapi {
         do {
             let (srpUsername, session) = try await pool.authenticate(username: username, password: password)
             try adoptSession(srpUsername, session)
+            openIdPasswordUser = isOpenID ? srpUsername : nil
             disabledAccount = nil
             await encAfterLogin(password)
             return profile
         } catch let ch as Challenge {
-            return try await handleChallenge(ch, username: username, password: password)
+            return try await handleChallenge(ch, username: username, password: password, openIdPassword: isOpenID)
         } catch let err as CognitoError {
             let message = err.message ?? ""
             switch err.code {
@@ -69,7 +95,8 @@ extension Skapi {
         }
     }
 
-    private func handleChallenge(_ ch: Challenge, username: String, password: String) async throws -> JSON {
+    /// openIdPassword: the password is the one openIdLogin() was handed by the server.
+    private func handleChallenge(_ ch: Challenge, username: String, password: String, openIdPassword: Bool = false) async throws -> JSON {
         let pool = try await userPool()
         let srpUsername = ch.parameters["USER_ID_FOR_SRP"]?.string ?? username
         switch ch.name {
@@ -83,22 +110,23 @@ extension Skapi {
                 do {
                     session = try await pool.completeNewPassword(username: srpUsername, newPassword: password, challengeSession: ch.session)
                 } catch let next as Challenge {
-                    return try await handleChallenge(next, username: username, password: password)
+                    return try await handleChallenge(next, username: username, password: password, openIdPassword: openIdPassword)
                 } catch let err as CognitoError {
                     throw SkapiError(err.message ?? "Failed to authenticate user.", code: err.code, cause: err)
                 }
                 try adoptSession(srpUsername, session)
+                openIdPasswordUser = openIdPassword ? srpUsername : nil
                 await encAfterLogin(password)
                 return profile
             }
             throw SkapiError("User's signup confirmation is required.", code: "SIGNUP_CONFIRMATION_NEEDED")
         case "SOFTWARE_TOKEN_MFA":
             // the password stays in memory only until verifyMFA, to open the encryption keyring
-            pendingMFA = (srpUsername, ch.session, password)
+            pendingMFA = (srpUsername, ch.session, password, openIdPassword)
             throw SkapiError("A code from the authenticator app is required to sign in. Call verifyMFA() with the code.", code: "MFA_REQUIRED")
         case "SELECT_MFA_TYPE":
             let next = try await pool.selectMFAType(username: srpUsername, answerName: "SOFTWARE_TOKEN_MFA", challengeSession: ch.session)
-            return try await handleChallenge(next, username: username, password: password)
+            return try await handleChallenge(next, username: username, password: password, openIdPassword: openIdPassword)
         case "SMS_MFA":
             throw SkapiError("Sign-in codes by SMS are not supported.", code: "INVALID_REQUEST")
         case "MFA_SETUP":
@@ -119,6 +147,7 @@ extension Skapi {
         do {
             let (name, session) = try await pool.authenticateCustom(username: username, proof: proof)
             try adoptSession(name, session)
+            openIdPasswordUser = nil
             disabledAccount = nil
             return profile
         } catch let ch as Challenge {
@@ -152,7 +181,7 @@ extension Skapi {
         switch ch.name {
         case "SOFTWARE_TOKEN_MFA":
             // no password on this path: verifyMFA's encAfterLogin does nothing with an empty one
-            pendingMFA = (name, ch.session, "")
+            pendingMFA = (name, ch.session, "", false)
             throw SkapiError("A code from the authenticator app is required to sign in. Call verifyMFA() with the code.", code: "MFA_REQUIRED")
         case "SELECT_MFA_TYPE":
             let next = try await userPool().selectMFAType(username: name, answerName: "SOFTWARE_TOKEN_MFA", challengeSession: ch.session)
@@ -225,6 +254,7 @@ extension Skapi {
         }
         pendingMFA = nil
         try adoptSession(pending.username, session)
+        openIdPasswordUser = pending.openIdPassword ? pending.username : nil
         disabledAccount = nil
         await encAfterLogin(pending.password)
         return profile
@@ -285,6 +315,7 @@ extension Skapi {
         let session = SkapiSession(idToken: idToken, accessToken: accessToken, refreshToken: refreshToken)
         let username = payload["cognito:username"]?.string ?? ""
         try adoptSession(username, session)
+        openIdPasswordUser = nil
         try await userPool().cacheTokens(username, session)
         return profile
     }
@@ -484,7 +515,7 @@ extension Skapi {
         _ = try Check.password(.string(currentPassword), field: "current_password")
         _ = try Check.password(.string(newPassword), field: "new_password")
         // the keyring gets a wrap under the new password BEFORE the password changes (fails while locked)
-        let rewrapped = try await encRewrapPassword(current: currentPassword, new: newPassword)
+        let staleWraps = try await encRewrapPassword(current: currentPassword, new: newPassword)
         do {
             _ = try await userPool().call("ChangePassword", accessToken: accessToken(),
                                           ["PreviousPassword": .string(currentPassword), "ProposedPassword": .string(newPassword)])
@@ -496,7 +527,7 @@ extension Skapi {
             }
             throw parsedCognitoError(err)
         }
-        if rewrapped { await encPruneWraps() }
+        if let stale = staleWraps { await encPruneWraps(stale) }
         return "SUCCESS: Password has been changed."
     }
 

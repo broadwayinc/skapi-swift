@@ -69,6 +69,16 @@ public actor Skapi {
     var pool: UserPool?
     var sess: SkapiSession?
     var cognitoUsername: String?
+    /// The Cognito username openIdLogin() signed in with the password the server handed the SDK (the
+    /// app never saw it), or nil for any other sign-in. Kept next to the stored tokens, so a session
+    /// restored after a relaunch still knows it.
+    var openIdPasswordUser: String? {
+        didSet {
+            guard let p = pool, oldValue != openIdPasswordUser else { return }
+            if let old = oldValue { p.storage.removeItem("\(p.keyPrefix).\(old).openIdPassword") }
+            if let u = openIdPasswordUser { p.storage.setItem("\(p.keyPrefix).\(u).openIdPassword", "1") }
+        }
+    }
     var userObj: JSONObject?
     var restoreTask: Task<Bool, Never>?
     var restoreDone = false
@@ -90,7 +100,8 @@ public actor Skapi {
     var privateAccessKey: [String: String] = [:]
     var myUniqueIds: [String: [String: String]] = [:]
     var handedOutFileUrls: [String: String] = [:]  // getFile url given out -> the stored file url
-    var pendingMFA: (username: String, session: String?, password: String)?
+    /// openIdPassword: the password is the one openIdLogin() was handed by the server.
+    var pendingMFA: (username: String, session: String?, password: String, openIdPassword: Bool)?
     var requestSignupConfirmation: String?
     var disabledAccount: String?
     var anonymousTask: Task<Void, Never>?
@@ -218,6 +229,7 @@ public actor Skapi {
                 }
             }
             try adoptSession(username, session)
+            openIdPasswordUser = pool.storage.getItem("\(pool.keyPrefix).\(username).openIdPassword") == "1" ? username : nil
             if userObj?["anonymous"]?.bool == true {
                 // a temporary account restored from storage: check it still exists, and keep it alive
                 startAnonymousKeepAlive(beatNow: true)
@@ -242,7 +254,7 @@ public actor Skapi {
             encClear(deleteDevice: true)  // the previous user's remembered key leaves this device too
             if let p = pool {
                 stopAnonymousKeepAlive()
-                for key in ["idToken", "accessToken", "refreshToken", "clockDrift", "userData"] {
+                for key in ["idToken", "accessToken", "refreshToken", "clockDrift", "userData", "openIdPassword"] {
                     p.storage.removeItem("\(p.keyPrefix).\(previous).\(key)")
                 }
             }
@@ -265,6 +277,7 @@ public actor Skapi {
         if let u = cognitoUsername, let p = pool { p.clearCachedTokens(u) }
         sess = nil
         cognitoUsername = nil
+        openIdPasswordUser = nil
         userObj = nil
         signOuts += 1  // a refresh still running from before this point is not adopted
         restoreRefreshedToken = nil

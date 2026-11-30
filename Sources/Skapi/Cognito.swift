@@ -151,7 +151,7 @@ final class UserPool: @unchecked Sendable {
 
     func clearCachedTokens(_ username: String) {
         let p = "\(keyPrefix).\(username)"
-        for k in ["\(p).idToken", "\(p).accessToken", "\(p).refreshToken", "\(keyPrefix).LastAuthUser", "\(p).clockDrift", "\(p).userData"] {
+        for k in ["\(p).idToken", "\(p).accessToken", "\(p).refreshToken", "\(keyPrefix).LastAuthUser", "\(p).clockDrift", "\(p).userData", "\(p).openIdPassword"] {
             storage.removeItem(k)
         }
     }
@@ -185,6 +185,25 @@ final class UserPool: @unchecked Sendable {
     /// SRP sign-in. Returns (username for SRP, session), or throws Challenge for a next step
     /// (NEW_PASSWORD_REQUIRED, SOFTWARE_TOKEN_MFA, ...) and CognitoError for a refusal.
     func authenticate(username: String, password: String) async throws -> (String, SkapiSession) {
+        let (srpUsername, answer) = try await srpPasswordVerifier(username: username, password: password)
+        return (srpUsername, try finish(srpUsername, answer))
+    }
+
+    /// Checks that password is the account's current password with the same SRP exchange as
+    /// authenticate(). Nothing is stored or returned: the tokens of a successful check are dropped,
+    /// and the signed-in session is left as it is. Returns when the password is correct (tokens, or
+    /// a next step that only follows a correct password); throws CognitoError for a refusal
+    /// (NotAuthorizedException for a wrong password), or for an answer it cannot read as either.
+    func verifyPassword(username: String, password: String) async throws {
+        let (_, answer) = try await srpPasswordVerifier(username: username, password: password)
+        let name = answer["ChallengeName"]?.string ?? ""
+        if answer["AuthenticationResult"]?.object != nil ||
+            ["SOFTWARE_TOKEN_MFA", "SMS_MFA", "SELECT_MFA_TYPE", "MFA_SETUP", "NEW_PASSWORD_REQUIRED"].contains(name) { return }
+        throw CognitoError(message: "The password could not be checked: unexpected sign-in step \(name).", code: "UnexpectedChallenge", status: nil)
+    }
+
+    /// InitiateAuth USER_SRP_AUTH, then the PASSWORD_VERIFIER answer. Returns (username for SRP, the raw answer).
+    private func srpPasswordVerifier(username: String, password: String) async throws -> (String, JSONObject) {
         let helper = try SRP.Helper(poolName: poolName)
         let data = try await client.request("InitiateAuth", [
             "AuthFlow": "USER_SRP_AUTH",
@@ -213,7 +232,7 @@ final class UserPool: @unchecked Sendable {
         if let s = data["Session"]?.string { body["Session"] = .string(s) }
         body["ClientMetadata"] = [:]
         let answer = try await client.request("RespondToAuthChallenge", body)
-        return (srpUsername, try finish(srpUsername, answer))
+        return (srpUsername, answer)
     }
 
     /// CUSTOM_AUTH sign-in with the OpenID sign-in proof (openid-logger's openid_auth answer). No SRP_A,
