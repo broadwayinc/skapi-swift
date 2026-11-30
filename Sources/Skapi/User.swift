@@ -669,7 +669,16 @@ extension Skapi {
         // run for the keyring to unlock.
         if enc == nil { body["custom_auth"] = true }
         // ACCOUNT_EXISTS (the account exists and merge was not asked) comes back as the server's error.
-        let reply = try await call("openid-logger", .object(body))
+        let reply: JSON
+        do {
+            reply = try await call("openid-logger", .object(body))
+        } catch let err as SkapiError {
+            // an older server refuses the custom_auth key: send once more without it (password path)
+            let msg = err.message.lowercased()
+            guard body["custom_auth"] != nil, err.code == "INVALID_REQUEST", msg.contains("custom_auth"), msg.contains("invalid") else { throw err }
+            body.removeValue(forKey: "custom_auth")
+            reply = try await call("openid-logger", .object(body))
+        }
         if let auth = reply["openid_auth"]?.object, let username = auth["username"]?.string, let proof = auth["proof"]?.string,
            !username.isEmpty, !proof.isEmpty {
             // used at once: the proof lives 5 minutes, so it is never kept
