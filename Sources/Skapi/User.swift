@@ -802,10 +802,33 @@ extension Skapi {
     }
 
     /// Turns two-step login on with a code from the authenticator app set up by `setupMFA`.
+    ///
+    /// With `password` (the account's current password) and two-step login still off, every other
+    /// session of the account is signed out too, on every device, and this one stays signed in: the
+    /// password is checked first (a wrong one throws `INCORRECT_USERNAME_OR_PASSWORD` and changes
+    /// nothing), then after the code is accepted Cognito GlobalSignOut ends every session, and this
+    /// object signs in again with the password before two-step login is turned on. If that sign-in
+    /// fails, this object is signed out too and it throws `INVALID_REQUEST`, with two-step login still
+    /// off. A session `openIdLogin()` signed in has no password the app knows: `password` there is
+    /// refused, with `INVALID_REQUEST` or `INCORRECT_USERNAME_OR_PASSWORD`. With two-step login already
+    /// on, `password` is checked and nothing is signed out. skapi-js 2.9.0 enableMFA.
     @discardableResult
-    public func enableMFA(code: String) async throws -> String {
+    public func enableMFA(code: String, password: String? = nil) async throws -> String {
         let code = try Check.mfaCode(code)
-        let token = try await mfaUser("turn on MFA")
+        let password = password ?? ""
+        var token = try await mfaUser("turn on MFA")
+        let username = cognitoUsername ?? ""
+        // signing the other sessions out takes a sign-in again without a code, so only while MFA is off
+        var signOutOthers = false
+        if !password.isEmpty { signOutOthers = try await getMFAStatus()["enabled"]?.bool != true }
+        if !password.isEmpty {
+            // verifyCurrentPassword() returns without a check for an openIdLogin() session (the app never
+            // saw that password), so such a session is refused here before it is called
+            if !username.isEmpty, openIdPasswordUser == username {
+                throw SkapiError("This session was signed in with an OpenID provider and has no password to check. Turn on MFA without \"password\".", code: "INVALID_REQUEST")
+            }
+            try await verifyCurrentPassword(password)
+        }
         do {
             _ = try await userPool().call("VerifySoftwareToken", accessToken: token, ["UserCode": .string(code)])
         } catch let err as CognitoError {
@@ -821,6 +844,23 @@ extension Skapi {
             }
             throw parsedCognitoError(err)
         }
+        if signOutOthers {
+            // every refresh token of the account is revoked, this session's too
+            do {
+                _ = try await userPool().call("GlobalSignOut", accessToken: token)
+            } catch let err as CognitoError {
+                throw parsedCognitoError(err)
+            }
+            // this session signs in again before MFA is on, so no code is asked for; the new tokens
+            // replace the old ones in place and in storage, as a login does
+            do {
+                _ = try await authenticate(username, password, raw: true)
+            } catch {
+                clearSession()
+                throw SkapiError("Every session was signed out, but this one could not sign in again. MFA is still off: sign in and turn it on again.", code: "INVALID_REQUEST", cause: error)
+            }
+            token = try await mfaUser("turn on MFA")
+        }
         do {
             _ = try await userPool().call("SetUserMFAPreference", accessToken: token,
                                           ["SoftwareTokenMfaSettings": ["Enabled": true, "PreferredMfa": true]])
@@ -830,10 +870,55 @@ extension Skapi {
         return "SUCCESS: MFA has been enabled."
     }
 
-    /// Turns two-step login off.
+    /// Turns two-step login off. Needs proof that the person holding the device owns the account: a
+    /// current 6 digit `code` from the authenticator app, or the account `password`. When both are
+    /// given the code is used. With MFA already off it returns at once, with no check.
+    ///
+    /// Throws `INVALID_PARAMETER` when neither is given (or the code is not 6 digits), `INVALID_CODE`
+    /// for a wrong or already used code, `REQUEST_EXCEED` after too many attempts, and
+    /// `INCORRECT_USERNAME_OR_PASSWORD` for a wrong password. A session `openIdLogin()` signed in has
+    /// no password the app knows: a password there is refused, with `INVALID_REQUEST` or
+    /// `INCORRECT_USERNAME_OR_PASSWORD`, so give a code instead.
+    /// The check does not replace the current session. skapi-js 2.9.0 disableMFA.
     @discardableResult
-    public func disableMFA() async throws -> String {
+    public func disableMFA(code: String? = nil, password: String? = nil) async throws -> String {
+        let hasCode = !(code ?? "").isEmpty
+        let hasPassword = !(password ?? "").isEmpty
+        guard hasCode || hasPassword else {
+            throw paramError("A current code from the authenticator app (\"code\") or the account password (\"password\") is required to turn off MFA.")
+        }
+        let checkedCode = try hasCode ? Check.mfaCode(code) : ""
         let token = try await mfaUser("turn off MFA")
+        guard try await getMFAStatus()["enabled"]?.bool == true else {
+            return "SUCCESS: MFA has been disabled."
+        }
+        if hasCode {
+            let result: JSONObject
+            do {
+                result = try await userPool().call("VerifySoftwareToken", accessToken: token, ["UserCode": .string(checkedCode)])
+            } catch let err as CognitoError {
+                if ["EnableSoftwareTokenMFAException", "CodeMismatchException"].contains(err.code) {
+                    throw SkapiError("Incorrect authenticator code.", code: "INVALID_CODE", cause: err)
+                }
+                if err.code == "ExpiredCodeException" {
+                    throw SkapiError("This authenticator code was already used. Wait for the next code.", code: "INVALID_CODE", cause: err)
+                }
+                if ["TooManyRequestsException", "LimitExceededException", "TooManyFailedAttemptsException"].contains(err.code) {
+                    throw SkapiError("Too many attempts. Please try again later.", code: "REQUEST_EXCEED", cause: err)
+                }
+                throw parsedCognitoError(err)
+            }
+            guard result["Status"]?.string == "SUCCESS" else {
+                throw SkapiError("Incorrect authenticator code.", code: "INVALID_CODE")
+            }
+        } else {
+            // verifyCurrentPassword() returns without a check for an openIdLogin() session (the app never
+            // saw that password), so such a session is refused here before it is called
+            if let u = cognitoUsername, !u.isEmpty, openIdPasswordUser == u {
+                throw SkapiError("This session was signed in with an OpenID provider and has no password to check. Give a current code from the authenticator app instead.", code: "INVALID_REQUEST")
+            }
+            try await verifyCurrentPassword(password ?? "")
+        }
         do {
             _ = try await userPool().call("SetUserMFAPreference", accessToken: token,
                                           ["SoftwareTokenMfaSettings": ["Enabled": false, "PreferredMfa": false]])
