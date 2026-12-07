@@ -8,7 +8,7 @@ Package.resolved
 xcuserdata/
 DerivedData/
 *.xcuserstate
-
+nohup.out
 # Editors and OS
 .DS_Store
 .vscode/
