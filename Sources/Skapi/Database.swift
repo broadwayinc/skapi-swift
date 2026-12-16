@@ -46,14 +46,6 @@ extension Skapi {
         return u["service"]?.string == service && u["owner"]?.string == "skapi"
     }
 
-    func requireLoginGate(_ method: String) async throws {
-        let conn = try await ensureConnection()
-        if !(await signedIn()), conn["opt"]?["require_login"] == .bool(true) {
-            throw SkapiError("This project requires users to sign in before reading its database, so \"\(method)\" is not available to a signed-out visitor.",
-                             code: "REQUIRE_LOGIN")
-        }
-    }
-
     // ---- query builder ----------------------------------------------------------------------
 
     func buildQuery(_ queryIn: JSON?, isDelete: Bool) async throws -> (JSONObject, String?) {
@@ -182,7 +174,6 @@ extension Skapi {
     }
 
     func getRecords(_ query: JSON?, fetchOptions: JSONObject?) async throws -> JSON {
-        try await requireLoginGate("getRecords")
         let (q, refId) = try await buildQuery(query, isDelete: false)
         let signedIn = await self.signedIn()
         var result = try await call("get-records", .object(q), auth: signedIn, method: signedIn ? "POST" : "GET", fetchOptions: fetchOptions)
