@@ -102,7 +102,8 @@ extension Skapi {
     /// Calls another API through Skapi. options: url (required), method, headers, data, params,
     /// secretName (a client secret stored on skapi.com; put "$CLIENT_SECRET" where it goes),
     /// skapiHeaders, queue, expires, stream, poll (milliseconds between checks), multipart, responseType,
-    /// notify (status push for a queued request: see onRequestStatus), cref (your own reference for the
+    /// notify (status push for a queued request, on by default for a signed-in user since 2.9.6, false turns
+    /// it off: see onRequestStatus), cref (your own reference for the
     /// request: 1 to 64 letters, digits, "_" or "-", stored on it and handed back by the reply and every
     /// read, so a send whose reply was lost can be found instead of sent again).
     ///
@@ -179,6 +180,11 @@ extension Skapi {
         if (latency > 0 || params["stream"].truthy) && !params["queue"].truthy {
             params["queue"] = .string("\(me.isEmpty ? "anonymous" : me)-" + DB.randomKey(6))
         }
+        // Status push is on by default (2.9.6) for a queued request of a signed-in user: the caller
+        // named a queue, or poll or stream made one above. An explicit "notify" (true or false) is
+        // sent as given. With no user there is no connection to push to, so nothing is added. Only
+        // "notify": true in the server's reply slows the poll down.
+        if params["notify"] == nil && signedIn && params["queue"].truthy { params["notify"] = .bool(true) }
         var body = JSONObject()
         guard let url = params["url"]?.string, !url.isEmpty else { throw paramError("\"url\" should be type: <string>.") }
         try Skapi.absoluteURL(url)
