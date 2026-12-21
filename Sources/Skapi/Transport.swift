@@ -132,6 +132,7 @@ final class WakeSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = false
     private var cancelled = false
+    private var finished = false
     private var waiter: (id: Int, cont: CheckedContinuation<Bool, Never>)?
     private var timer: Task<Void, Never>?
     private var nextId = 0
@@ -146,6 +147,10 @@ final class WakeSignal: @unchecked Sendable {
         }
         c?.resume(returning: true)
     }
+
+    /// Set once the server said the request is over.
+    var over: Bool { lock.locked { finished } }
+    func setOver() { lock.locked { finished = true } }
 
     /// Forgets a wake that arrived meanwhile.
     func clear() { lock.locked { pending = false } }

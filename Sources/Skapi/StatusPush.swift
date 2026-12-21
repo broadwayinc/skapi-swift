@@ -86,7 +86,7 @@ final class StatusPush: @unchecked Sendable {
     private var retryTask: Task<Void, Never>?
     private var lingerTask: Task<Void, Never>?
     private var listeners: [Int: @Sendable (RequestStatusEvent) -> Void] = [:]
-    private var wakers: [String: [Int: @Sendable () -> Void]] = [:]
+    private var wakers: [String: [Int: @Sendable (String) -> Void]] = [:]
     private var nextId = 0
 
     /// The server acknowledged `notify` on a dispatch.
@@ -98,8 +98,8 @@ final class StatusPush: @unchecked Sendable {
         lock.locked { acked && frameSeen && (current?.isOpen ?? false) }
     }
 
-    /// Run `wake` whenever a frame names this request. Returns the unregister.
-    func addWaker(_ id: String, _ wake: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
+    /// Run `wake` with the new status whenever a frame names this request. Returns the unregister.
+    func addWaker(_ id: String, _ wake: @escaping @Sendable (String) -> Void) -> @Sendable () -> Void {
         let key = shortRequestId(id)
         let token: Int = lock.locked {
             nextId += 1
@@ -220,7 +220,7 @@ final class StatusPush: @unchecked Sendable {
             let event = RequestStatusEvent(type: "status", id: id, queue: e["q"]?.string, status: s, previous: e["p"]?.string,
                                            updated: e["t"]?.number, executed: e["att"]?.number)
             let wake = lock.locked { Array((wakers[id] ?? [:]).values) }
-            for w in wake { w() }
+            for w in wake { w(s) }
             emit(event)
         }
     }

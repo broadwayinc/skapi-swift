@@ -327,7 +327,13 @@ extension Skapi {
         if notify {
             // Held, and frames naming this request listened to, for the poll's whole life.
             unhold = statusPush.hold(self)
-            unwake = statusPush.addWaker(fullId) { signal.wake() }
+            // Once the server says the request is over it is read at the normal interval until the result
+            // is in hand: no frame will follow, so a read that still found it running must not wait a
+            // heartbeat (skapi-js 2.9.7).
+            unwake = statusPush.addWaker(fullId) { status in
+                if status != "pending" && status != "running" { signal.setOver() }
+                signal.wake()
+            }
         }
         defer {
             unwake?()
@@ -341,7 +347,7 @@ extension Skapi {
             let woken = try await signal.sleep(ms: nextWait)
             nextWait = wait
             // Status frames are arriving: read when one names this request, otherwise only as a heartbeat.
-            if notify && !woken && statusPush.warm, let at = lastPollAt, monoMs() - at < StatusPush.idlePollMs { continue }
+            if notify && !woken && !signal.over && statusPush.warm, let at = lastPollAt, monoMs() - at < StatusPush.idlePollMs { continue }
             // Signed out: nothing to read with, and asking for a token on every check would sign out again.
             if auth, !(await signedIn()) { continue }
             while true {
@@ -381,8 +387,13 @@ extension Skapi {
                 let more = envelope && result["more"].truthy
                 if more && moved { stalled = 0; continue }
                 if running { stalled = 0; break }
-                stalled = more ? stalled + 1 : 0
-                if more && stalled < Skapi.streamDegradedRetries {
+                signal.setOver()
+                // A read that ends before the stream's last seq (final_seq, when the server sends one): chunk
+                // reads can lag the writes by a moment. A few more ticks, as for "more".
+                let last = envelope && result["status"] == .string("resolved") ? result["final_seq"]?.number : nil
+                let short = onStream != nil && Double(cursor) < (last ?? 0)
+                stalled = more || short ? stalled + 1 : 0
+                if (more || short) && stalled < Skapi.streamDegradedRetries {
                     signal.clear()  // a degraded read waits out the interval: re-asking a failing table at once does not help
                     break
                 }
