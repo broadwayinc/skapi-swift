@@ -11,16 +11,14 @@ extension Skapi {
 
     /// Drops every remembered unique_id that points at one of these records (renamed or deleted).
     func forgetUniqueIds(_ scope: String, _ recordIds: Set<String>) {
-        guard var known = myUniqueIds[scope] else { return }
-        for (uid, rid) in known where recordIds.contains(rid) { known[uid] = nil }
-        myUniqueIds[scope] = known
+        myUniqueIds.forgetRecords(scope, recordIds)
     }
 
     /// After a write: the record's current unique_id, and none of its earlier ones.
     func rememberUniqueId(_ scope: String, _ record: JSON) {
         guard let rid = record["record_id"]?.string, !rid.isEmpty else { return }
         forgetUniqueIds(scope, [rid])
-        if let uid = record["unique_id"]?.string, !uid.isEmpty { myUniqueIds[scope, default: [:]][uid] = rid }
+        if let uid = record["unique_id"]?.string, !uid.isEmpty { myUniqueIds.set(scope, uid, rid) }
     }
 
     /// A record file url getFile gave out may come back to deleteFiles or remove_bin. The server
@@ -60,7 +58,7 @@ extension Skapi {
             if let list = single.array {
                 let ids = list.compactMap { $0.string }
                 if query.contains("unique_id") {
-                    for uid in ids { myUniqueIds[scope]?[uid] = nil }
+                    for uid in ids { myUniqueIds.remove(scope, uid) }
                 } else if isDelete {
                     forgetUniqueIds(scope, Set(ids))
                 }
@@ -69,9 +67,9 @@ extension Skapi {
             let s = single.string ?? ""
             isReferenceFetch = s
             if let key = cachedPrivateKey(s) { query["private_key"] = .string(key) }
-            let cached = myUniqueIds[scope]?[s]
+            let cached = myUniqueIds.get(scope, s)
             if isDelete {
-                myUniqueIds[scope]?[s] = nil
+                myUniqueIds.remove(scope, s)
                 if query.contains("record_id") { forgetUniqueIds(scope, [s]) }
             } else if let c = cached {
                 query["record_id"] = .string(c)
@@ -329,7 +327,7 @@ extension Skapi {
         var isReferencePost: String?
 
         if let rid = c["record_id"], !rid.isNull {
-            if let s = rid.string, let cached = myUniqueIds[scope]?[s] { out["record_id"] = .string(cached) }
+            if let s = rid.string, let cached = myUniqueIds.get(scope, s) { out["record_id"] = .string(cached) }
             else { out["record_id"] = .string(try DB.validateString(rid, "record_id", maxLength: 0)) }
         }
         if let u = c["unique_id"] {
@@ -398,7 +396,7 @@ extension Skapi {
                 out["reference"] = ["record_id": nil]
             } else if !ref.truthy {
             } else if let s = ref.string {
-                let r = myUniqueIds[scope]?[s] ?? s
+                let r = myUniqueIds.get(scope, s) ?? s
                 out["reference"] = .string(r)
                 isReferencePost = r
             } else if var nr = ref.object {

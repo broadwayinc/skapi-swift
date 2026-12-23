@@ -123,7 +123,7 @@ public actor Skapi {
 
     // per-instance state, as in skapi-js
     var privateAccessKey: [String: String] = [:]
-    var myUniqueIds: [String: [String: String]] = [:]
+    var myUniqueIds = UniqueIdCache()
     var handedOutFileUrls: [String: String] = [:]  // getFile url given out -> the stored file url
     /// openIdPassword: the password is the one openIdLogin() was handed by the server.
     var pendingMFA: (username: String, session: String?, password: String, openIdPassword: Bool)?
