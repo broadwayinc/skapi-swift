@@ -135,7 +135,9 @@ final class Requester: @unchecked Sendable {
     private var admin: JSONObject?
     private var record: JSONObject?
     /// paging: the startKeys a query has seen, newest last ("end" when the list is done)
-    private var startKeyHistory: [String: [String: [String]]] = [:]
+    /// The places of one list, page by page. A class, so a request holds on to the list it reads for.
+    private final class PageSeries { var keys: [String] = [] }
+    private var startKeyHistory: [String: [String: PageSeries]] = [:]
 
     init(service: String, owner: String, version: String, targetCDN: String?, timeout: TimeInterval, session: URLSession) {
         self.service = service
@@ -293,7 +295,8 @@ final class Requester: @unchecked Sendable {
         }
 
         // paging: a query asked again with fetchMore continues from the last startKey it got
-        var historyKey: String?
+        var series: PageSeries?
+        var historyKey = ""
         if case .object(var bo) = body {
             if let startKey = bo["startKey"], startKey.truthy {
                 if startKey == .string("start") {
@@ -309,17 +312,18 @@ final class Requester: @unchecked Sendable {
             var params = JSONObject()
             for (k, v) in bo where k != "startKey" && k != "private_key" { params[k] = v }
             let hk = Prim.md5Hex(fingerprint + "/" + sortedKeys(.object(params)).jsonString)
-            historyKey = hk
-            let seenBefore: [String]? = lock.locked {
-                var history = startKeyHistory[dest] ?? [:]
-                if !fetchMore {
-                    history[hk] = nil
-                    startKeyHistory[dest] = history
-                    return nil
-                }
-                return history[hk]
+            // A new list replaces the one before it now, not when its first page arrives, so a page
+            // still on its way to the old list cannot leave its place in the new one.
+            let (list, seen): (PageSeries, [String]) = lock.locked {
+                // One that was only asked for so far is shared: its first page answers both.
+                if let known = startKeyHistory[dest]?[hk], fetchMore || known.keys.isEmpty { return (known, known.keys) }
+                let new = PageSeries()
+                startKeyHistory[dest, default: [:]][hk] = new
+                return (new, [])
             }
-            if let seen = seenBefore, let last = seen.last {
+            series = list
+            historyKey = hk
+            if let last = seen.last {
                 if last == "end" {
                     return Result(json: ["list": [], "startKey": "end", "endOfList": true,
                                          "startKeyHistory": .array(seen.map { .string($0) })], bytes: Data())
@@ -352,21 +356,22 @@ final class Requester: @unchecked Sendable {
 
         var result = try await send(url: url, method: method, headers: headers, payload: payload, raw: raw)
 
-        if let hk = historyKey, let o = result.json.object, let sk = o["startKey"], sk.truthy {
+        if let list = series, let o = result.json.object, let sk = o["startKey"], sk.truthy {
             let entry = sk == .string("end") ? "end" : sk.jsonString
             let seen: [String] = lock.locked {
-                var history = startKeyHistory[dest] ?? [:]
-                var seen = history[hk] ?? []
-                if !seen.contains(entry) { seen.append(entry) }
-                history[hk] = seen
-                startKeyHistory[dest] = history
-                return seen
+                if !list.keys.contains(entry) { list.keys.append(entry) }
+                return list.keys
             }
             var out = JSONObject()
             out["startKeyHistory"] = .array(seen.map { .string($0) })
             for (k, v) in o where k != "startKeyHistory" { out[k] = v }
             if o.contains("startKeyHistory") { out["startKeyHistory"] = o["startKeyHistory"] }
             result.json = .object(out)
+        } else if let list = series {
+            // no list: a post, a single answer
+            lock.locked {
+                if list.keys.isEmpty, startKeyHistory[dest]?[historyKey] === list { startKeyHistory[dest]?[historyKey] = nil }
+            }
         }
         return result
     }

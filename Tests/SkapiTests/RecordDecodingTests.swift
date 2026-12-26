@@ -24,7 +24,7 @@ final class RecordDecodingTests: XCTestCase {
     }
 
     func testVersion() {
-        XCTAssertEqual(skapiVersion, "2.9.8")
+        XCTAssertEqual(skapiVersion, "2.9.9")
     }
 
     func testSourceDefaultsIncludeCanModifyReferencingRecords() async throws {
