@@ -208,8 +208,11 @@ extension Skapi {
 
     /// "grp_<two digits>" and "grp_pv" (private), the counts per access group in an answer, by the name they are returned under.
     private static func groupCountName(_ key: String) -> String {
-        let x = String(key.dropFirst(4))
-        return "number_of_records_in_access_group_" + (["pv": "private", "00": "public", "01": "authorized", "99": "admin"][x] ?? x)
+        "number_of_records_in_access_group_" + groupName(String(key.dropFirst(4)))
+    }
+
+    private static func groupName(_ group: String) -> String {
+        ["pv": "private", "00": "public", "01": "authorized", "99": "admin"][group] ?? group
     }
 
     /// The project's tables, with their record counts.
@@ -300,6 +303,16 @@ extension Skapi {
                                         "index": .string(DB.decodeDelimiters(parts.count > 2 ? parts[2] : "")),
                                         "number_of_records": i["cnt_rec"] ?? .null]
                 for (k, v) in rename { if let x = i[k] { item[v] = x } }
+                if let groups = i["grp"]?.object {
+                    // the same numbers for each access group the caller may read
+                    var out = JSONObject()
+                    for g in groups.keys {
+                        var numbers: JSONObject = ["number_of_records": groups[g]?["cnt_rec"] ?? .null]
+                        for (k, v) in rename { if let x = groups[g]?[k] { numbers[v] = x } }
+                        out[Self.groupName(g)] = .object(numbers)
+                    }
+                    item["access_groups"] = .object(out)
+                }
                 return .object(item)
             })
         }
