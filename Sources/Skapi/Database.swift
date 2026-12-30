@@ -266,11 +266,11 @@ extension Skapi {
         return res
     }
 
-    /// The indexes used in a table, with counts, totals and averages.
-    public func getIndexes(_ query: JSON, fetchOptions: FetchOptions? = nil) async throws -> JSON {
-        let query = query.object ?? JSONObject()
-        if !query["table"].truthy { throw DB.err("\"table\" is required.") }
-        var p: JSONObject = ["table": .string(try DB.tableName(query["table"], "table", allowEmpty: true))]
+    /// The indexes used in a table, or in every table when none is given, with counts, totals and averages.
+    public func getIndexes(_ query: JSON? = nil, fetchOptions: FetchOptions? = nil) async throws -> JSON {
+        let query = query?.object ?? JSONObject()
+        var p = JSONObject()
+        if query["table"].truthy { p["table"] = .string(try DB.tableName(query["table"], "table", allowEmpty: true)) }
         if query.contains("index") { p["index"] = .string(try DB.indexName(query["index"], "index.name")) }
         if let o = query["order"] {
             guard var no = o.object else { throw DB.err("\(jd(o)) is invalid in \"order\". allowed type or value is: Type<object>.") }
