@@ -206,6 +206,12 @@ extension Skapi {
         return result
     }
 
+    /// "grp_<two digits>" and "grp_pv" (private), the counts per access group in an answer, by the name they are returned under.
+    private static func groupCountName(_ key: String) -> String {
+        let x = String(key.dropFirst(4))
+        return "number_of_records_in_access_group_" + (["pv": "private", "00": "public", "01": "authorized", "99": "admin"][x] ?? x)
+    }
+
     /// The project's tables, with their record counts.
     public func getTables(_ query: JSON? = nil, fetchOptions: FetchOptions? = nil) async throws -> JSON {
         let query = query?.object ?? JSONObject()
@@ -214,14 +220,12 @@ extension Skapi {
         if query.contains("condition") { p["condition"] = .string(try DB.condition(query["condition"], DB.conditionsNE)) }
         for k in ["service", "owner"] where query.contains(k) { p[k] = query[k] }
         var res = try await call("get-table", .object(p), auth: await signedIn(), fetchOptions: fetchOptions?.object)
-        let names = ["pv": "private", "00": "public", "01": "authorized", "99": "admin"]
         if let list = res["list"]?.array {
             res["list"] = .array(list.map { itemJSON in
                 guard var item = itemJSON.object else { return itemJSON }
                 for k in item.keys where k.hasPrefix("grp_") {
-                    let x = String(k.dropFirst(4))
                     let v = item.removeValue(forKey: k)
-                    item["number_of_records_in_access_group_\(names[x] ?? x)"] = v
+                    item[Self.groupCountName(k)] = v
                 }
                 for (old, new) in [("cnt_rec", "number_of_records"), ("tbl", "table"), ("srvc", "service")] where item.contains(old) {
                     item[new] = item.removeValue(forKey: old)
@@ -245,8 +249,15 @@ extension Skapi {
         if let list = res["list"]?.array {
             res["list"] = .array(list.map { item in
                 let parts = (item["tag"]?.string ?? "").components(separatedBy: "/")
-                return ["table": .string(DB.decodeDelimiters(parts.count > 1 ? parts[1] : "")), "tag": .string(DB.decodeDelimiters(parts[0])),
-                        "number_of_records": item["cnt_rec"] ?? .null]
+                var out: JSONObject = ["table": .string(DB.decodeDelimiters(parts.count > 1 ? parts[1] : "")), "tag": .string(DB.decodeDelimiters(parts[0])),
+                                       "number_of_records": item["cnt_rec"] ?? .null]
+                if let object = item.object {
+                    let groups = object.keys.filter { $0.hasPrefix("grp_") }
+                    // a backend without counts per access group sends the total only
+                    if !groups.isEmpty { out["number_of_records"] = .number(groups.reduce(0.0) { $0 + (object[$1]?.number ?? 0) }) }
+                    for k in groups { out[Self.groupCountName(k)] = object[k] }
+                }
+                return .object(out)
             })
         }
         return res
