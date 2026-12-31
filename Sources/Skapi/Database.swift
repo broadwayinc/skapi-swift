@@ -215,7 +215,8 @@ extension Skapi {
         ["pv": "private", "00": "public", "01": "authorized", "99": "admin"][group] ?? group
     }
 
-    /// The project's tables, with their record counts.
+    /// The project's tables: record counts, size, and last_updated, when a record in the table was last added,
+    /// edited, moved to another access group or deleted (ms; missing when not since 2026-12-31).
     public func getTables(_ query: JSON? = nil, fetchOptions: FetchOptions? = nil) async throws -> JSON {
         let query = query?.object ?? JSONObject()
         var p = JSONObject()
@@ -240,7 +241,8 @@ extension Skapi {
         return res
     }
 
-    /// The tags used in a table, with their record counts.
+    /// The tags used in a table, with their record counts. Without table and tag every tag of the project, the most
+    /// used first, or the least used first with ascending: true.
     public func getTags(_ query: JSON? = nil, fetchOptions: FetchOptions? = nil) async throws -> JSON {
         let query = query?.object ?? JSONObject()
         var p = JSONObject()

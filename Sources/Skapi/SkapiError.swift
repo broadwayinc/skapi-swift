@@ -25,7 +25,7 @@ public struct SkapiError: Error, CustomStringConvertible, LocalizedError, @unche
 }
 
 /// The SDK version, aligned with skapi-js 2.9.9.
-public let skapiVersion = "2.9.11"
+public let skapiVersion = "2.9.12"
 
 func paramError(_ message: String, _ code: String = "INVALID_PARAMETER") -> SkapiError {
     SkapiError(message, code: code)
